@@ -17,6 +17,7 @@
  * under the License.
  */
 import { t } from '@apache-superset/core/translation';
+import { logging } from '@apache-superset/core/utils';
 import { nanoid } from 'nanoid';
 import type { BootstrapData } from 'src/types/bootstrapTypes';
 import type { InitialState } from 'src/hooks/apiResources/sqlLab';
@@ -245,7 +246,9 @@ export default function getInitialState({
       }
     }
   } catch (error) {
-    // continue regardless of error
+    // Corrupt or unparsable persisted state should not block SQL Lab from
+    // loading, but swallowing it silently hides why cached tabs disappear.
+    logging.warn('Failed to hydrate SQL Lab state from localStorage', error);
   }
 
   return {

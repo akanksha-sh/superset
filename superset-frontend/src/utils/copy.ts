@@ -61,10 +61,12 @@ const copyTextToClipboard = (getText: () => Promise<string>) =>
 
             try {
               if (!document.execCommand('copy')) {
-                reject();
+                reject(
+                  new Error('document.execCommand("copy") was unsuccessful'),
+                );
               }
             } catch (err) {
-              reject();
+              reject(err);
             }
 
             document.body.removeChild(span);

@@ -18,6 +18,7 @@
  */
 
 import { t } from '@apache-superset/core/translation';
+import { logging } from '@apache-superset/core/utils';
 import { SupersetClient } from '@superset-ui/core';
 import rison from 'rison';
 import { Dispatch, SetStateAction } from 'react';
@@ -112,6 +113,7 @@ export const fetchPaginatedData = async ({
 
     setData(allResults);
   } catch (err) {
+    logging.error(errorMessage, err);
     addDangerToast(t(errorMessage));
   } finally {
     setLoadingState((prev: boolean | Record<string, boolean>) => {
