@@ -25,11 +25,6 @@ import { parse as parseContentDisposition } from 'content-disposition';
 const MAX_BLOB_SIZE = 100 * 1024 * 1024;
 
 /**
- * Downloads a blob as a file using a temporary anchor element
- * @param blob - The blob to download
- * @param fileName - The filename to use for the download
- */
-/**
  * Derives a download filename from response headers, falling back when absent.
  */
 export function getFilenameFromResponse(
@@ -59,15 +54,19 @@ export function getFilenameFromResponse(
 
 export function downloadBlob(blob: Blob, fileName: string): void {
   const url = window.URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  let isAttached = false;
   try {
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = fileName;
-    a.style.display = 'none';
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
+    anchor.href = url;
+    anchor.download = fileName;
+    anchor.style.display = 'none';
+    document.body.appendChild(anchor);
+    isAttached = true;
+    anchor.click();
   } finally {
+    if (isAttached) {
+      document.body.removeChild(anchor);
+    }
     window.URL.revokeObjectURL(url);
   }
 }
@@ -97,22 +96,10 @@ export default async function handleResourceExport(
       );
     }
 
-    // Parse filename from Content-Disposition header
-    const disposition = response.headers.get('Content-Disposition');
-    let fileName = `${resource}_export.zip`;
-
-    if (disposition) {
-      try {
-        const parsed = parseContentDisposition(disposition);
-        if (parsed?.parameters?.filename) {
-          fileName = parsed.parameters.filename;
-        }
-      } catch (error) {
-        logging.warn('Failed to parse Content-Disposition header:', error);
-      }
-    }
-
-    // Convert response to blob and trigger download
+    const fileName = getFilenameFromResponse(
+      response,
+      `${resource}_export.zip`,
+    );
     const blob = await response.blob();
     downloadBlob(blob, fileName);
 

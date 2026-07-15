@@ -349,7 +349,7 @@ test('cleans up blob URL even when download fails', async () => {
     handleResourceExport('dashboard', [1], doneMock),
   ).rejects.toThrow('Click failed');
 
-  // Verify cleanup still happens
+  expect(document.body.removeChild).toHaveBeenCalledWith(mockAnchor);
   expect(window.URL.revokeObjectURL).toHaveBeenCalledWith('blob:mock-url');
   expect(doneMock).toHaveBeenCalled();
 });

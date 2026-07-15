@@ -21,7 +21,6 @@ import { useSelector } from 'react-redux';
 import { useToasts } from 'src/components/MessageToasts/withToasts';
 import { last } from 'lodash-es';
 import rison from 'rison';
-import { parse as parseContentDisposition } from 'content-disposition';
 import { t } from '@apache-superset/core/translation';
 import { SupersetClient, SupersetApiError } from '@superset-ui/core';
 import { logging } from '@apache-superset/core/utils';
@@ -30,6 +29,7 @@ import {
   LOG_ACTIONS_DASHBOARD_DOWNLOAD_AS_PDF,
 } from 'src/logger/LogUtils';
 import { RootState } from 'src/dashboard/types';
+import { downloadBlob, getFilenameFromResponse } from 'src/utils/export';
 import { getDashboardUrlParams } from 'src/utils/urlUtils';
 import { DownloadScreenshotFormat } from '../components/menu/DownloadMenuItems/types';
 
@@ -100,23 +100,10 @@ export const useDownloadScreenshot = (
           parseMethod: 'raw',
         })
           .then((response: Response) => {
-            const disposition = response.headers.get('Content-Disposition');
-            let fileName = `screenshot.${format}`; // default filename
-
-            if (disposition) {
-              try {
-                const parsed = parseContentDisposition(disposition);
-                if (parsed?.parameters?.filename) {
-                  fileName = parsed.parameters.filename;
-                }
-              } catch (error) {
-                console.warn(
-                  'Failed to parse Content-Disposition header:',
-                  error,
-                );
-              }
-            }
-
+            const fileName = getFilenameFromResponse(
+              response,
+              `screenshot.${format}`,
+            );
             return response.blob().then(blob => ({ blob, fileName }));
           })
           .then(({ blob, fileName }) => {
@@ -125,14 +112,7 @@ export const useDownloadScreenshot = (
             }
             isDownloaded = true;
             stopIntervals('success');
-            const url = window.URL.createObjectURL(blob);
-            const a = document.createElement('a');
-            a.href = url;
-            a.download = fileName;
-            document.body.appendChild(a);
-            a.click();
-            document.body.removeChild(a);
-            window.URL.revokeObjectURL(url);
+            downloadBlob(blob, fileName);
           })
           .catch(err => {
             if ((err as SupersetApiError).status === 404) {
