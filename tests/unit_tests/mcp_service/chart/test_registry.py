@@ -39,10 +39,15 @@ from superset.mcp_service.chart.registry import (
 
 @pytest.fixture(autouse=True)
 def _isolated_registry(monkeypatch):
-    """Run each test against a clean registry without touching the real one."""
-    monkeypatch.setattr(registry_module, "_REGISTRY", {})
-    monkeypatch.setattr(registry_module, "_plugins_loaded", True)
-    monkeypatch.setattr(registry_module, "_plugins_load_failed", False)
+    """Run each test against a clean registry without touching the real one.
+
+    Swaps the module-level singleton for a fresh ``_ChartTypeRegistry`` so the
+    module-level functions (which delegate to it) operate on isolated state.
+    """
+    fresh = registry_module._ChartTypeRegistry()
+    fresh._plugins_loaded = True
+    fresh._plugins_load_failed = False
+    monkeypatch.setattr(registry_module, "_registry", fresh)
 
 
 class _FakePlugin(BaseChartPlugin):
@@ -151,7 +156,7 @@ def test_get_registry_returns_proxy():
 
 def test_plugins_lock_allows_register_during_lazy_import():
     """The registry lock is re-entrant for plugin registration during import."""
-    assert isinstance(registry_module._plugins_lock, type(threading.RLock()))
+    assert isinstance(registry_module._registry._lock, type(threading.RLock()))
 
 
 def test_registry_proxy_get():
@@ -181,14 +186,14 @@ def test_ensure_plugins_loaded_skips_when_load_failed(monkeypatch):
     """_ensure_plugins_loaded returns immediately when _plugins_load_failed is set."""
     from superset.mcp_service.chart.registry import _ensure_plugins_loaded
 
-    monkeypatch.setattr(registry_module, "_plugins_loaded", False)
-    monkeypatch.setattr(registry_module, "_plugins_load_failed", True)
+    registry_module._registry._plugins_loaded = False
+    registry_module._registry._plugins_load_failed = True
 
     # If the function tried to import, the real plugins module would load and flip
     # _plugins_loaded to True. The circuit breaker should prevent that.
     _ensure_plugins_loaded()
 
-    assert registry_module._plugins_loaded is False
+    assert registry_module._registry._plugins_loaded is False
 
 
 def test_ensure_plugins_loaded_sets_failed_flag_on_error(monkeypatch):
@@ -197,16 +202,16 @@ def test_ensure_plugins_loaded_sets_failed_flag_on_error(monkeypatch):
 
     from superset.mcp_service.chart.registry import _ensure_plugins_loaded
 
-    monkeypatch.setattr(registry_module, "_plugins_loaded", False)
-    monkeypatch.setattr(registry_module, "_plugins_load_failed", False)
-    monkeypatch.setattr(registry_module, "_plugins_lock", threading.Lock())
+    registry_module._registry._plugins_loaded = False
+    registry_module._registry._plugins_load_failed = False
+    registry_module._registry._lock = threading.Lock()
 
     # Setting the module to None in sys.modules causes ImportError on import.
     with patch.dict("sys.modules", {"superset.mcp_service.chart.plugins": None}):
         _ensure_plugins_loaded()
 
-    assert registry_module._plugins_load_failed is True
-    assert registry_module._plugins_loaded is False
+    assert registry_module._registry._plugins_load_failed is True
+    assert registry_module._registry._plugins_loaded is False
 
 
 def test_ensure_plugins_loaded_rolls_back_partial_registration(monkeypatch):
@@ -217,9 +222,9 @@ def test_ensure_plugins_loaded_rolls_back_partial_registration(monkeypatch):
     existing_plugin = _FakePlugin()
     partial_plugin = _AnotherPlugin()
 
-    monkeypatch.setattr(registry_module, "_REGISTRY", {"fake": existing_plugin})
-    monkeypatch.setattr(registry_module, "_plugins_loaded", False)
-    monkeypatch.setattr(registry_module, "_plugins_load_failed", False)
+    registry_module._registry._plugins = {"fake": existing_plugin}
+    registry_module._registry._plugins_loaded = False
+    registry_module._registry._plugins_load_failed = False
 
     def fail_plugin_import(name, globals=None, locals=None, fromlist=(), level=0):
         if name == "superset.mcp_service.chart.plugins":
@@ -231,8 +236,8 @@ def test_ensure_plugins_loaded_rolls_back_partial_registration(monkeypatch):
 
     _ensure_plugins_loaded()
 
-    assert registry_module._plugins_load_failed is True
-    assert registry_module._REGISTRY == {"fake": existing_plugin}
+    assert registry_module._registry._plugins_load_failed is True
+    assert registry_module._registry._plugins == {"fake": existing_plugin}
 
 
 def test_reset_for_testing_clears_cached_plugins_package(monkeypatch):
@@ -240,13 +245,68 @@ def test_reset_for_testing_clears_cached_plugins_package(monkeypatch):
     module_name = "superset.mcp_service.chart.plugins"
 
     monkeypatch.setitem(sys.modules, module_name, ModuleType(module_name))
-    monkeypatch.setattr(registry_module, "_REGISTRY", {"fake": _FakePlugin()})
-    monkeypatch.setattr(registry_module, "_plugins_loaded", True)
-    monkeypatch.setattr(registry_module, "_plugins_load_failed", True)
+    registry_module._registry._plugins = {"fake": _FakePlugin()}
+    registry_module._registry._plugins_loaded = True
+    registry_module._registry._plugins_load_failed = True
 
     _reset_for_testing()
 
-    assert registry_module._REGISTRY == {}
-    assert registry_module._plugins_loaded is False
-    assert registry_module._plugins_load_failed is False
+    assert registry_module._registry._plugins == {}
+    assert registry_module._registry._plugins_loaded is False
+    assert registry_module._registry._plugins_load_failed is False
     assert module_name not in sys.modules
+
+
+# ---------------------------------------------------------------------------
+# Encapsulation: state lives on _ChartTypeRegistry instances, not module globals
+# ---------------------------------------------------------------------------
+
+
+def test_registry_instances_have_isolated_state():
+    """Two registries do not share plugin state (no mutable module globals)."""
+    from superset.mcp_service.chart.registry import _ChartTypeRegistry
+
+    reg_a = _ChartTypeRegistry()
+    reg_b = _ChartTypeRegistry()
+    reg_a._plugins_loaded = True
+    reg_b._plugins_loaded = True
+
+    reg_a.register(_FakePlugin())
+
+    assert reg_a.get("fake") is not None
+    assert reg_b.get("fake") is None
+    assert reg_a._plugins is not reg_b._plugins
+
+
+def test_module_functions_delegate_to_singleton():
+    """Module-level helpers operate on the _registry singleton instance."""
+    plugin = _FakePlugin()
+    registry_module._registry.register(plugin)
+    assert get("fake") is plugin
+
+
+def test_reset_does_not_rebind_singleton():
+    """reset() mutates the existing instance rather than replacing it."""
+    original = registry_module._registry
+    registry_module._registry._plugins = {"fake": _FakePlugin()}
+
+    _reset_for_testing()
+
+    assert registry_module._registry is original
+    assert registry_module._registry._plugins == {}
+
+
+def test_configure_isolated_per_instance():
+    """configure() only affects the instance it is called on."""
+    from superset.mcp_service.chart.registry import _ChartTypeRegistry
+
+    reg_a = _ChartTypeRegistry()
+    reg_b = _ChartTypeRegistry()
+    reg_a._plugins_loaded = reg_b._plugins_loaded = True
+    reg_a.register(_FakePlugin())
+    reg_b.register(_FakePlugin())
+
+    reg_a.configure(disabled={"fake"})
+
+    assert reg_a.get("fake") is None
+    assert reg_b.get("fake") is not None

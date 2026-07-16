@@ -36,9 +36,10 @@ from superset.mcp_service.chart.registry import (
 @pytest.fixture(autouse=True)
 def _isolated_registry(monkeypatch):
     """Isolated registry with two known plugins and a clean filter for each test."""
-    monkeypatch.setattr(registry_module, "_REGISTRY", {})
-    monkeypatch.setattr(registry_module, "_plugins_loaded", True)
-    monkeypatch.setattr(registry_module, "_filter_config", _PluginFilterConfig())
+    fresh = registry_module._ChartTypeRegistry()
+    fresh._plugins_loaded = True
+    fresh._filter_config = _PluginFilterConfig()
+    monkeypatch.setattr(registry_module, "_registry", fresh)
     register(_AlphaPlugin())
     register(_BetaPlugin())
 

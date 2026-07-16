@@ -48,11 +48,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_REGISTRY: dict[str, "ChartTypePlugin"] = {}
-_plugins_loaded = False
-_plugins_load_failed = False
-_plugins_lock = threading.RLock()
-
 # ---------------------------------------------------------------------------
 # Plugin filter — replaced atomically by configure() at app startup.
 # Default: all registered plugins visible (no disabled set, no callable).
@@ -67,189 +62,250 @@ class _PluginFilterConfig:
     enabled_func: PluginEnabledFunc | None = None
 
 
-_filter_config: _PluginFilterConfig = _PluginFilterConfig()
+class _ChartTypeRegistry:
+    """Encapsulated chart type plugin registry.
+
+    Holds all mutable state (registered plugins, lazy-load flags, and the
+    runtime filter config) as instance attributes guarded by a re-entrant lock.
+    Keeping the state on an object rather than in module-level globals avoids
+    the ``global`` mutation that PLW0603 flags as a thread-safety and
+    testability hazard, while preserving the module-level function API below.
+    """
+
+    def __init__(self) -> None:
+        self._plugins: dict[str, "ChartTypePlugin"] = {}
+        self._plugins_loaded = False
+        self._plugins_load_failed = False
+        self._filter_config = _PluginFilterConfig()
+        self._lock = threading.RLock()
+
+    def _ensure_plugins_loaded(self) -> None:
+        """Lazily import the plugins package to populate the registry.
+
+        Called before every registry lookup so the registry is always populated,
+        even when callers (tests, chart_utils, validators) import this module
+        directly without first importing app.py.
+        """
+        if self._plugins_loaded or self._plugins_load_failed:
+            return
+        with self._lock:
+            if not self._plugins_loaded and not self._plugins_load_failed:
+                registry_before_import = dict(self._plugins)
+                try:
+                    import superset.mcp_service.chart.plugins  # noqa: F401
+
+                    self._plugins_loaded = True
+                except Exception:  # noqa: BLE001 — plugin import may raise anything
+                    self._plugins.clear()
+                    self._plugins.update(registry_before_import)
+                    self._plugins_load_failed = True
+                    logger.exception(
+                        "Failed to load built-in chart type plugins; "
+                        "further lookups will return None"
+                    )
+
+    def configure(
+        self,
+        disabled: Iterable[str] | None = None,
+        enabled_func: PluginEnabledFunc | None = None,
+    ) -> None:
+        """Set runtime plugin filters. Called once during app initialization.
+
+        Replaces the filter config atomically with a single assignment so
+        concurrent readers always observe a consistent
+        (disabled_plugins, enabled_func) pair.
+
+        Args:
+            disabled: chart_type strings to suppress. Accepts any iterable (set,
+                frozenset, list, tuple). Ignored when enabled_func is provided.
+            enabled_func: callable(chart_type) -> bool.  When set, overrides
+                ``disabled``.  Must be cheap and in-process — no network I/O per
+                call.  On exception the registry fails *closed* (plugin hidden).
+        """
+        if enabled_func is not None and not callable(enabled_func):
+            raise TypeError("enabled_func must be callable or None")
+
+        new_config = _PluginFilterConfig(
+            disabled_plugins=frozenset(disabled or ()),
+            enabled_func=enabled_func,
+        )
+        self._filter_config = new_config
+
+        if new_config.disabled_plugins:
+            logger.info(
+                "MCP chart plugins disabled: %s", sorted(new_config.disabled_plugins)
+            )
+        if new_config.enabled_func is not None:
+            logger.info(
+                "MCP chart plugin dynamic filter configured: %r",
+                new_config.enabled_func,
+            )
+
+    def _is_plugin_enabled(self, chart_type: str) -> bool:
+        """Return True if the plugin is currently enabled (not filtered out)."""
+        config = self._filter_config  # read once — atomic reference in CPython
+        if config.enabled_func is not None:
+            try:
+                return bool(config.enabled_func(chart_type))
+            except Exception:  # noqa: BLE001 — operator callable may raise anything
+                logger.warning(
+                    "MCP_CHART_PLUGIN_ENABLED_FUNC raised for chart_type=%r; "
+                    "failing closed (plugin hidden)",
+                    chart_type,
+                    exc_info=True,
+                )
+                return False
+        return chart_type not in config.disabled_plugins
+
+    def register(self, plugin: "ChartTypePlugin") -> None:
+        """Register a chart type plugin in the registry."""
+        if not plugin.chart_type:
+            raise ValueError(
+                f"{type(plugin).__name__} must define a non-empty chart_type"
+            )
+        with self._lock:
+            if plugin.chart_type in self._plugins:
+                logger.warning(
+                    "Overwriting existing plugin for chart_type=%r", plugin.chart_type
+                )
+            for existing in self._plugins.values():
+                if existing.chart_type == plugin.chart_type:
+                    continue
+                colliding = plugin.native_viz_types.keys() & existing.native_viz_types
+                if colliding:
+                    # display_name_for_viz_type() resolves to the first plugin in
+                    # iteration order, making the later registration unreachable.
+                    logger.warning(
+                        "Plugin %r declares native_viz_types %s already claimed by "
+                        "plugin %r; viz_type display-name lookups will resolve to "
+                        "the earlier registration",
+                        plugin.chart_type,
+                        sorted(colliding),
+                        existing.chart_type,
+                    )
+            self._plugins[plugin.chart_type] = plugin
+        logger.debug("Registered chart plugin: %r", plugin.chart_type)
+
+    def get(self, chart_type: str) -> "ChartTypePlugin | None":
+        """Return the plugin for chart_type, or None if unknown or disabled."""
+        self._ensure_plugins_loaded()
+        if chart_type not in self._plugins or not self._is_plugin_enabled(chart_type):
+            return None
+        return self._plugins[chart_type]
+
+    def all_types(self) -> list[str]:
+        """Return enabled registered chart type strings in insertion order."""
+        self._ensure_plugins_loaded()
+        return [ct for ct in self._plugins if self._is_plugin_enabled(ct)]
+
+    def is_registered(self, chart_type: str) -> bool:
+        """Return True if chart_type has a registered plugin, regardless of state.
+
+        Use this to distinguish an unknown chart type from a disabled one.
+        Use is_enabled() to check whether the plugin is currently available.
+        """
+        self._ensure_plugins_loaded()
+        return chart_type in self._plugins
+
+    def is_enabled(self, chart_type: str) -> bool:
+        """Return True if chart_type is registered AND currently enabled."""
+        self._ensure_plugins_loaded()
+        return chart_type in self._plugins and self._is_plugin_enabled(chart_type)
+
+    def display_name_for_viz_type(self, viz_type: str) -> str | None:
+        """Return the user-facing display name for a Superset-internal viz_type.
+
+        Searches every registered plugin's ``native_viz_types`` mapping.
+        Returns None if no plugin recognises the viz_type.
+
+        Example::
+
+            display_name_for_viz_type("echarts_timeseries_line")  # "Line Chart"
+            display_name_for_viz_type("pivot_table_v2")           # "Pivot Table"
+            display_name_for_viz_type("unknown_type")             # None
+        """
+        self._ensure_plugins_loaded()
+        for plugin in self._plugins.values():
+            name = plugin.native_viz_types.get(viz_type)
+            if name is not None:
+                return name
+        return None
+
+    def reset(self) -> None:
+        """Reset all registry state to defaults.
+
+        Only for use in tests that need a clean slate.  Calling this in
+        production will discard all registered plugins and any runtime filter
+        configuration.  Mutating the encapsulated instance keeps the reset
+        contained to this object; it also pops
+        ``superset.mcp_service.chart.plugins`` from ``sys.modules`` so lazy
+        loading can re-run registration.
+        """
+        with self._lock:
+            self._plugins = {}
+            self._plugins_loaded = False
+            self._plugins_load_failed = False
+            self._filter_config = _PluginFilterConfig()
+            sys.modules.pop("superset.mcp_service.chart.plugins", None)
+
+
+# Process-wide registry singleton. The module-level functions below delegate to
+# it so existing imports (``from ...registry import get``) keep working.
+_registry = _ChartTypeRegistry()
 
 
 def _ensure_plugins_loaded() -> None:
-    """Lazily import the plugins package to populate _REGISTRY.
-
-    Called before every registry lookup so the registry is always populated,
-    even when callers (tests, chart_utils, validators) import this module
-    directly without first importing app.py.
-    """
-    global _plugins_loaded, _plugins_load_failed
-    if _plugins_loaded or _plugins_load_failed:
-        return
-    with _plugins_lock:
-        if not _plugins_loaded and not _plugins_load_failed:
-            registry_before_import = dict(_REGISTRY)
-            try:
-                import superset.mcp_service.chart.plugins  # noqa: F401
-
-                _plugins_loaded = True
-            except Exception:  # noqa: BLE001 — plugin import may raise anything
-                _REGISTRY.clear()
-                _REGISTRY.update(registry_before_import)
-                _plugins_load_failed = True
-                logger.exception(
-                    "Failed to load built-in chart type plugins; "
-                    "further lookups will return None"
-                )
+    """Lazily import the plugins package to populate the registry."""
+    _registry._ensure_plugins_loaded()
 
 
 def configure(
     disabled: Iterable[str] | None = None,
     enabled_func: PluginEnabledFunc | None = None,
 ) -> None:
-    """Set runtime plugin filters. Called once during app initialization.
-
-    Replaces the filter config atomically with a single assignment so concurrent
-    readers always observe a consistent (disabled_plugins, enabled_func) pair.
-
-    Args:
-        disabled: chart_type strings to suppress. Accepts any iterable (set,
-            frozenset, list, tuple). Ignored when enabled_func is provided.
-        enabled_func: callable(chart_type) -> bool.  When set, overrides
-            ``disabled``.  Must be cheap and in-process — no network I/O per
-            call.  On exception the registry fails *closed* (plugin hidden).
-    """
-    global _filter_config
-
-    if enabled_func is not None and not callable(enabled_func):
-        raise TypeError("enabled_func must be callable or None")
-
-    new_config = _PluginFilterConfig(
-        disabled_plugins=frozenset(disabled or ()),
-        enabled_func=enabled_func,
-    )
-    _filter_config = new_config
-
-    if new_config.disabled_plugins:
-        logger.info(
-            "MCP chart plugins disabled: %s", sorted(new_config.disabled_plugins)
-        )
-    if new_config.enabled_func is not None:
-        logger.info(
-            "MCP chart plugin dynamic filter configured: %r", new_config.enabled_func
-        )
-
-
-def _is_plugin_enabled(chart_type: str) -> bool:
-    """Return True if the plugin is currently enabled (not filtered out)."""
-    config = _filter_config  # read once — atomic reference in CPython
-    if config.enabled_func is not None:
-        try:
-            return bool(config.enabled_func(chart_type))
-        except Exception:  # noqa: BLE001 — operator-supplied callable may raise anything
-            logger.warning(
-                "MCP_CHART_PLUGIN_ENABLED_FUNC raised for chart_type=%r; "
-                "failing closed (plugin hidden)",
-                chart_type,
-                exc_info=True,
-            )
-            return False
-    return chart_type not in config.disabled_plugins
+    """Set runtime plugin filters. Called once during app initialization."""
+    _registry.configure(disabled=disabled, enabled_func=enabled_func)
 
 
 def register(plugin: "ChartTypePlugin") -> None:
-    """Register a chart type plugin in the global registry."""
-    if not plugin.chart_type:
-        raise ValueError(f"{type(plugin).__name__} must define a non-empty chart_type")
-    with _plugins_lock:
-        if plugin.chart_type in _REGISTRY:
-            logger.warning(
-                "Overwriting existing plugin for chart_type=%r", plugin.chart_type
-            )
-        for existing in _REGISTRY.values():
-            if existing.chart_type == plugin.chart_type:
-                continue
-            colliding = plugin.native_viz_types.keys() & existing.native_viz_types
-            if colliding:
-                # display_name_for_viz_type() resolves to the first plugin in
-                # iteration order, making the later registration unreachable.
-                logger.warning(
-                    "Plugin %r declares native_viz_types %s already claimed by "
-                    "plugin %r; viz_type display-name lookups will resolve to "
-                    "the earlier registration",
-                    plugin.chart_type,
-                    sorted(colliding),
-                    existing.chart_type,
-                )
-        _REGISTRY[plugin.chart_type] = plugin
-    logger.debug("Registered chart plugin: %r", plugin.chart_type)
+    """Register a chart type plugin in the registry."""
+    _registry.register(plugin)
 
 
 def get(chart_type: str) -> "ChartTypePlugin | None":
     """Return the plugin for chart_type, or None if unknown or disabled."""
-    _ensure_plugins_loaded()
-    if chart_type not in _REGISTRY or not _is_plugin_enabled(chart_type):
-        return None
-    return _REGISTRY[chart_type]
+    return _registry.get(chart_type)
 
 
 def all_types() -> list[str]:
     """Return enabled registered chart type strings in insertion order."""
-    _ensure_plugins_loaded()
-    return [ct for ct in _REGISTRY if _is_plugin_enabled(ct)]
+    return _registry.all_types()
 
 
 def is_registered(chart_type: str) -> bool:
-    """Return True if chart_type has a registered plugin, regardless of enabled state.
-
-    Use this to distinguish an unknown chart type from a disabled one.
-    Use is_enabled() to check whether the plugin is currently available.
-    """
-    _ensure_plugins_loaded()
-    return chart_type in _REGISTRY
+    """Return True if chart_type has a registered plugin, regardless of state."""
+    return _registry.is_registered(chart_type)
 
 
 def is_enabled(chart_type: str) -> bool:
     """Return True if chart_type is registered AND currently enabled."""
-    _ensure_plugins_loaded()
-    return chart_type in _REGISTRY and _is_plugin_enabled(chart_type)
+    return _registry.is_enabled(chart_type)
 
 
 def display_name_for_viz_type(viz_type: str) -> str | None:
-    """Return the user-facing display name for a Superset-internal viz_type.
-
-    Searches every registered plugin's ``native_viz_types`` mapping.
-    Returns None if no plugin recognises the viz_type.
-
-    Example::
-
-        display_name_for_viz_type("echarts_timeseries_line")  # "Line Chart"
-        display_name_for_viz_type("pivot_table_v2")           # "Pivot Table"
-        display_name_for_viz_type("unknown_type")             # None
-    """
-    _ensure_plugins_loaded()
-    for plugin in _REGISTRY.values():
-        name = plugin.native_viz_types.get(viz_type)
-        if name is not None:
-            return name
-    return None
+    """Return the user-facing display name for a Superset-internal viz_type."""
+    return _registry.display_name_for_viz_type(viz_type)
 
 
 def _reset_for_testing() -> None:
-    """Reset all registry state to defaults.
+    """Reset all registry state to defaults (test helper).
 
-    Only for use in tests that need a clean slate.  Calling this in production
-    will discard all registered plugins and any runtime filter configuration.
-
-    **Caller responsibility**: This function pops ``superset.mcp_service.chart.plugins``
-    from ``sys.modules`` and directly assigns module globals (``_REGISTRY``,
-    ``_plugins_loaded``, etc.).  Direct global assignment is NOT automatically
-    reverted by pytest's ``monkeypatch`` fixture.  Callers must either use
-    ``monkeypatch.setattr`` for each global, or call ``_reset_for_testing()`` again
-    in teardown to restore the clean state.  See ``test_registry.py`` for the
-    recommended ``monkeypatch.setattr`` isolation pattern.
+    Delegates to the encapsulated singleton's ``reset()``.  Because state now
+    lives on the ``_registry`` instance, tests can also isolate themselves by
+    swapping ``_registry`` for a fresh ``_ChartTypeRegistry`` via
+    ``monkeypatch.setattr``.  See ``test_registry.py``.
     """
-    global _REGISTRY, _plugins_loaded, _plugins_load_failed, _filter_config
-    with _plugins_lock:
-        _REGISTRY = {}
-        _plugins_loaded = False
-        _plugins_load_failed = False
-        _filter_config = _PluginFilterConfig()
-        sys.modules.pop("superset.mcp_service.chart.plugins", None)
+    _registry.reset()
 
 
 class _RegistryProxy:
