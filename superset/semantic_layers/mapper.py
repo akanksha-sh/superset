@@ -512,55 +512,6 @@ def _get_filters_from_extras(extras: dict[str, Any]) -> set[Filter]:
     return filters
 
 
-def _get_time_axis_column(
-    query_object: ValidatedQueryObject,
-    all_dimensions: dict[str, Dimension],
-) -> str | None:
-    """
-    Determine which selected column is the time-axis (the one a time offset
-    applies to).
-
-    Legacy time-series charts encode this as ``query_object.granularity``.
-    Modern x-axis charts leave that empty and put the temporal column in
-    ``query_object.columns`` instead. Aggregate-only charts that just use a
-    ``TEMPORAL_RANGE`` adhoc filter (e.g. for time comparisons) carry the
-    temporal column only in ``query_object.filter``; we fall back to that so
-    the offset-aware filter path can still find a column to shift.
-    """
-    if query_object.granularity:
-        return query_object.granularity
-
-    dimension_names = set(all_dimensions.keys())
-
-    def is_temporal(name: str) -> bool:
-        dim = all_dimensions.get(name)
-        return dim is not None and (
-            pa.types.is_timestamp(dim.type)
-            or pa.types.is_date(dim.type)
-            or pa.types.is_time(dim.type)
-        )
-
-    for column in query_object.columns or []:
-        try:
-            name = _normalize_column(column, dimension_names)
-        except ValueError:
-            continue
-        if is_temporal(name):
-            return name
-
-    # Last resort: a TEMPORAL_RANGE filter (the shape produced by adhoc
-    # time-range filters on aggregate-only charts) carries the temporal
-    # column name in its ``col`` field.
-    for filter_ in query_object.filter or []:
-        if filter_.get("op") != FilterOperator.TEMPORAL_RANGE.value:
-            continue
-        col = filter_.get("col")
-        if isinstance(col, str) and is_temporal(col):
-            return col
-
-    return None
-
-
 def _get_time_filter(
     query_object: ValidatedQueryObject,
     time_offset: str | None,

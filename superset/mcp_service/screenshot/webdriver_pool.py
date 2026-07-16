@@ -398,40 +398,60 @@ class WebDriverPool:
             )
 
 
-# Global pool instance
-_global_pool: WebDriverPool | None = None
-_pool_lock = threading.Lock()
+class _WebDriverPoolManager:
+    """Encapsulates the process-wide WebDriver pool singleton.
+
+    Holds the pool instance and its creation lock as instance state so the
+    lifecycle can be managed without module-level ``global`` mutation, which is
+    a thread-safety and testability hazard.
+    """
+
+    def __init__(self) -> None:
+        self._pool: WebDriverPool | None = None
+        self._lock = threading.Lock()
+
+    def get(self) -> WebDriverPool:
+        """Get or lazily create the pool using double-checked locking."""
+        if self._pool is None:
+            with self._lock:
+                if self._pool is None:
+                    # Get pool configuration from Flask config
+                    config = current_app.config
+                    pool_config = config.get("WEBDRIVER_POOL", {})
+
+                    self._pool = WebDriverPool(
+                        max_pool_size=pool_config.get("MAX_POOL_SIZE", 5),
+                        max_age_seconds=pool_config.get("MAX_AGE_SECONDS", 3600),
+                        max_usage_count=pool_config.get("MAX_USAGE_COUNT", 50),
+                        idle_timeout_seconds=pool_config.get(
+                            "IDLE_TIMEOUT_SECONDS", 300
+                        ),
+                        health_check_interval=pool_config.get(
+                            "HEALTH_CHECK_INTERVAL", 60
+                        ),
+                    )
+                    logger.info("Initialized global WebDriver pool")
+
+        return self._pool
+
+    def shutdown(self) -> None:
+        """Shutdown the pool and clear the singleton reference."""
+        if self._pool is not None:
+            with self._lock:
+                if self._pool is not None:
+                    self._pool.shutdown()
+                    self._pool = None
+
+
+# Process-wide pool manager singleton.
+_pool_manager = _WebDriverPoolManager()
 
 
 def get_webdriver_pool() -> WebDriverPool:
     """Get or create the global WebDriver pool"""
-    global _global_pool
-
-    if _global_pool is None:
-        with _pool_lock:
-            if _global_pool is None:
-                # Get pool configuration from Flask config
-                config = current_app.config
-                pool_config = config.get("WEBDRIVER_POOL", {})
-
-                _global_pool = WebDriverPool(
-                    max_pool_size=pool_config.get("MAX_POOL_SIZE", 5),
-                    max_age_seconds=pool_config.get("MAX_AGE_SECONDS", 3600),
-                    max_usage_count=pool_config.get("MAX_USAGE_COUNT", 50),
-                    idle_timeout_seconds=pool_config.get("IDLE_TIMEOUT_SECONDS", 300),
-                    health_check_interval=pool_config.get("HEALTH_CHECK_INTERVAL", 60),
-                )
-                logger.info("Initialized global WebDriver pool")
-
-    return _global_pool
+    return _pool_manager.get()
 
 
 def shutdown_webdriver_pool() -> None:
     """Shutdown the global WebDriver pool"""
-    global _global_pool
-
-    if _global_pool is not None:
-        with _pool_lock:
-            if _global_pool is not None:
-                _global_pool.shutdown()
-                _global_pool = None
+    _pool_manager.shutdown()
