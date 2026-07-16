@@ -18,7 +18,8 @@
 
 import logging
 import uuid as uuid_module
-from typing import Any, Optional, Callable
+from typing import Any
+from collections.abc import Callable
 from collections.abc import Iterator
 
 import yaml
@@ -187,7 +188,7 @@ def _stabilize_chart_ids(payload: dict[str, Any]) -> None:
     if not isinstance(metadata, dict):
         return
 
-    def remap_id(old_id: Any) -> Optional[int]:
+    def remap_id(old_id: Any) -> int | None:
         """Map a single legacy chart id to its stabilized id, or ``None``.
 
         Returns ``None`` when the id is unknown or not coercible to ``int`` so
@@ -301,7 +302,7 @@ class ExportDashboardsCommand(ExportModelsCommand):
         # TODO (betodealmeida): move this logic to export_to_dict once this
         #  becomes the default export endpoint
         for key, new_name in JSON_KEYS.items():
-            value: Optional[str] = payload.pop(key, None)
+            value: str | None = payload.pop(key, None)
             if value:
                 try:
                     payload[new_name] = json.loads(value)
@@ -412,7 +413,7 @@ class ExportDashboardsCommand(ExportModelsCommand):
         # TODO (betodealmeida): move this logic to export_to_dict once this
         #  becomes the default export endpoint
         for key, new_name in JSON_KEYS.items():
-            value: Optional[str] = payload.pop(key, None)
+            value: str | None = payload.pop(key, None)
             if value:
                 try:
                     payload[new_name] = json.loads(value)

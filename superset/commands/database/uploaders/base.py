@@ -17,7 +17,7 @@
 import logging
 from abc import abstractmethod
 from functools import partial
-from typing import Any, Optional, TypedDict
+from typing import Any, TypedDict
 
 import pandas as pd
 from flask import current_app
@@ -62,7 +62,7 @@ class ReaderOptions(TypedDict, total=False):
 
 
 class FileMetadataItem(TypedDict):
-    sheet_name: Optional[str]
+    sheet_name: str | None
     column_names: list[str]
 
 
@@ -77,7 +77,7 @@ class BaseDataReader:
     to read data from multiple file types (e.g. CSV, Excel, etc.)
     """
 
-    def __init__(self, options: Optional[dict[str, Any]] = None) -> None:
+    def __init__(self, options: dict[str, Any] | None = None) -> None:
         self._options = options or {}
 
     @abstractmethod
@@ -91,7 +91,7 @@ class BaseDataReader:
         file: FileStorage,
         database: Database,
         table_name: str,
-        schema_name: Optional[str],
+        schema_name: str | None,
     ) -> None:
         self._dataframe_to_database(
             self.file_to_dataframe(file), database, table_name, schema_name
@@ -102,7 +102,7 @@ class BaseDataReader:
         df: pd.DataFrame,
         database: Database,
         table_name: str,
-        schema_name: Optional[str],
+        schema_name: str | None,
     ) -> None:
         """
         Upload DataFrame to database
@@ -146,11 +146,11 @@ class UploadCommand(BaseCommand):
         model_id: int,
         table_name: str,
         file: Any,
-        schema: Optional[str],
+        schema: str | None,
         reader: BaseDataReader,
     ) -> None:
         self._model_id = model_id
-        self._model: Optional[Database] = None
+        self._model: Database | None = None
         self._table_name = table_name
         self._schema = schema
         self._file = file
@@ -225,7 +225,7 @@ class UploadCommand(BaseCommand):
         sqla_table.fetch_metadata()
 
     @staticmethod
-    def _file_size_bytes(file: Any) -> Optional[int]:
+    def _file_size_bytes(file: Any) -> int | None:
         """
         Return the size of an uploaded file without consuming its stream.
 

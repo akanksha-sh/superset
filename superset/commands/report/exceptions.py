@@ -16,7 +16,6 @@
 # under the License.
 
 import math
-from typing import Optional
 
 from flask_babel import lazy_gettext as _
 
@@ -211,7 +210,7 @@ class ReportScheduleExecutorNotFoundError(CommandException):
     # task non-FAILURE, hiding the misconfiguration from that signal.
     status = 500
 
-    def __init__(self, username: str = "", exception: Optional[Exception] = None):
+    def __init__(self, username: str = "", exception: Exception | None = None):
         super().__init__(
             _(
                 "Report Schedule executor user %(username)s was not found.",
