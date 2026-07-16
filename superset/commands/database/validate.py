@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 from contextlib import closing
-from typing import Any, Optional
+from typing import Any
 
 from flask_babel import gettext as __
 
@@ -42,7 +42,7 @@ BYPASS_VALIDATION_ENGINES = {"bigquery", "datastore", "snowflake"}
 class ValidateDatabaseParametersCommand(BaseCommand):
     def __init__(self, properties: dict[str, Any]):
         self._properties = properties.copy()
-        self._model: Optional[Database] = None
+        self._model: Database | None = None
 
     def run(self) -> None:  # noqa: C901
         self.validate()
@@ -174,7 +174,7 @@ class ValidateDatabaseParametersCommand(BaseCommand):
         if (database_id := self._properties.get("id")) is not None:
             self._model = DatabaseDAO.find_by_id(database_id)
 
-    def _get_database_name_error(self) -> Optional[SupersetError]:
+    def _get_database_name_error(self) -> SupersetError | None:
         """Check for duplicate database name and return error if found."""
         database_id = self._properties.get("id")
 

@@ -16,7 +16,7 @@
 # under the License.
 import logging
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Any
 from uuid import uuid4
 
 from flask import current_app
@@ -50,7 +50,7 @@ class ExecuteReportScheduleNowCommand(BaseCommand):
 
     def __init__(self, model_id: int) -> None:
         self._model_id = model_id
-        self._model: Optional[ReportSchedule] = None
+        self._model: ReportSchedule | None = None
 
     def run(self) -> str:
         """

@@ -19,7 +19,7 @@ from __future__ import annotations
 import logging
 from collections import Counter
 from functools import partial
-from typing import Any, cast, Optional
+from typing import Any, cast
 from uuid import UUID
 
 from flask_appbuilder.models.sqla import Model
@@ -73,11 +73,11 @@ class UpdateDatasetCommand(UpdateMixin, BaseCommand):
         self,
         model_id: int,
         data: dict[str, Any],
-        override_columns: Optional[bool] = False,
+        override_columns: bool | None = False,
     ):
         self._model_id = model_id
         self._properties = data.copy()
-        self._model: Optional[SqlaTable] = None
+        self._model: SqlaTable | None = None
         self.override_columns = override_columns
         self._properties["override_columns"] = override_columns
 

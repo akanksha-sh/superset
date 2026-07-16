@@ -14,9 +14,9 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-from typing import Optional, TypedDict
+from typing import TypedDict
 
 
 class Entry(TypedDict):
-    owner: Optional[int]
+    owner: int | None
     value: str
